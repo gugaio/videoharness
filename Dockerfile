@@ -40,10 +40,10 @@ RUN mkdir -p /data \
 
 ENV NODE_ENV=production \
     VH_APP_HOST=0.0.0.0 \
-    VH_APP_PORT=3210 \
+    VH_APP_PORT=80 \
     VH_UI_DIST_DIR=/app/ui/dist
 
 USER harness
-EXPOSE 3210
+EXPOSE 80
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["node", "dist/infrastructure/index.js"]

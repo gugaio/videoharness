@@ -11,17 +11,17 @@ services:
         VITE_CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
     environment:
       VH_APP_HOST: 0.0.0.0
-      VH_APP_PORT: 3210
+      VH_APP_PORT: 80
       VH_UI_DIST_DIR: /app/ui/dist
       MOCK_PUBLIC_URL: ${VH_MOCK_PUBLIC_URL:-http://127.0.0.1:8080}
       VH_DATABASE_PATH: /data/history.sqlite
       CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
     ports:
-      - "127.0.0.1:${VH_WEB_PORT:-8080}:3210"
+      - "127.0.0.1:${VH_WEB_PORT:-8080}:80"
     volumes:
       - app-data:/data
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3210/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:80/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 5s
       timeout: 3s
       retries: 12
