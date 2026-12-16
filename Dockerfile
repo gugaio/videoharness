@@ -23,8 +23,9 @@ RUN npm run build && npm prune --omit=dev --no-audit --no-fund
 FROM node:22-bookworm-slim AS runtime
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends tini ffmpeg \
+  && apt-get install -y --no-install-recommends tini ffmpeg libcap2-bin \
   && rm -rf /var/lib/apt/lists/* \
+  && setcap 'cap_net_bind_service=+ep' /usr/local/bin/node \
   && groupadd --gid 10001 harness \
   && useradd --uid 10001 --gid harness --create-home --home-dir /home/harness --shell /usr/sbin/nologin harness
 
