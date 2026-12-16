@@ -5,10 +5,17 @@ import type { McpToken, McpTokenRepository } from "../../../application/ports/mc
 
 export class McpTokenStore implements McpTokenRepository {
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
 
-  constructor(path: string) {
-    if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true });
-    this.db = new DatabaseSync(path);
+  constructor(database: string | DatabaseSync) {
+    if (typeof database === "string") {
+      if (database !== ":memory:") mkdirSync(dirname(database), { recursive: true });
+      this.db = new DatabaseSync(database);
+      this.ownsDb = true;
+    } else {
+      this.db = database;
+      this.ownsDb = false;
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA busy_timeout = 5000;
@@ -44,5 +51,5 @@ export class McpTokenStore implements McpTokenRepository {
     return row ? { ownerId: row.owner_id, tokenId: row.id } : undefined;
   }
 
-  close(): void { this.db.close(); }
+  close(): void { if (this.ownsDb) this.db.close(); }
 }

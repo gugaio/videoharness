@@ -27,15 +27,6 @@ jobs:
           - image: backend
             context: .
             dockerfile: ./Dockerfile
-          - image: web
-            context: ./ui
-            dockerfile: ./ui/Dockerfile
-          - image: lens
-            context: ./lens
-            dockerfile: ./lens/Dockerfile
-          - image: mock
-            context: ./mock
-            dockerfile: ./mock/Dockerfile
 
     steps:
       - uses: actions/checkout@v4

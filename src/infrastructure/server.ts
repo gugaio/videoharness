@@ -1,11 +1,11 @@
-import { BoardStore } from "../adapters/outbound/sqlite/board-store.js";
-import type { BoardRepository } from "../application/ports/board-repository.js";
-import { registerBoardRoutes } from "../adapters/inbound/http/routes/boards.js";
+import { mkdirSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import Fastify from "fastify";
 import type { FastifyInstance } from "fastify";
-import type { IncrementalInspectionEngine, InspectionEngine } from "../application/ports/inspection-engine.js";
+import type { InspectionEngine } from "../application/ports/inspection-engine.js";
 import type { InspectionRepository } from "../application/ports/inspection-repository.js";
-import type { InvestigationRepository } from "../application/ports/investigation-repository.js";
+import type { McpTokenRepository } from "../application/ports/mcp-token-repository.js";
 import type { StreamMockEngine } from "../application/ports/stream-mock.js";
 import { createAuthHook, registerAuthErrorHandler } from "../adapters/inbound/http/auth.js";
 import { registerInspectionRoutes } from "../adapters/inbound/http/routes/inspections.js";
@@ -13,67 +13,95 @@ import { registerPlaybackRoutes } from "../adapters/inbound/http/routes/playback
 import { registerStreamRoutes } from "../adapters/inbound/http/routes/streams.js";
 import { registerMcpTokenRoutes } from "../adapters/inbound/http/routes/mcp-tokens.js";
 import { registerMcpRoutes } from "../adapters/inbound/mcp/server.js";
-import { registerInvestigationRoutes } from "../adapters/inbound/http/routes/investigations.js";
+import { registerStaticUi } from "../adapters/inbound/http/static-ui.js";
 import { McpTokenStore } from "../adapters/outbound/sqlite/mcp-token-store.js";
-import type { McpTokenRepository } from "../application/ports/mcp-token-repository.js";
-import { LensClient } from "../adapters/outbound/lens/lens-client.js";
-import { MockClient } from "../adapters/outbound/mock/mock-client.js";
 import { InspectionHistoryStore } from "../adapters/outbound/sqlite/inspection-history-store.js";
-import { InvestigationStore } from "../adapters/outbound/sqlite/investigation-store.js";
+import { LocalInspectionEngine } from "../inspect/engine.js";
+import { registerLocalMockDataPlane } from "../streams/data-plane.js";
+import { LocalStreamMockEngine } from "../streams/engine.js";
+import { StreamStore } from "../streams/store.js";
 import type { AppConfig } from "./config.js";
 
 export type AppDeps = {
   inspectionEngine?: InspectionEngine;
   inspectionRepository?: InspectionRepository & Partial<Pick<InspectionHistoryStore, "close">>;
-  streamMock?: StreamMockEngine;
+  streamMock?: StreamMockEngine & { close?: () => void };
   mcpTokens?: McpTokenRepository & { close?: () => void };
-  boards?: BoardRepository & { close?: () => void };
-  investigations?: InvestigationRepository & { close?: () => void };
 };
 
 export function buildApp(config: AppConfig, deps: AppDeps = {}): FastifyInstance {
-  const app = Fastify({ logger: { redact: ["req.headers.authorization"] } });
+  const app = Fastify({
+    logger: { redact: ["req.headers.authorization"] },
+    rewriteUrl(req) {
+      const url = req.url ?? "/";
+      return url.startsWith("/api/") ? url.slice(4) : url;
+    },
+  });
 
-  const inspectionEngine = deps.inspectionEngine ?? new LensClient(config.lensUrl);
-  const inspectionRepository = deps.inspectionRepository ?? new InspectionHistoryStore(config.databasePath ?? ":memory:");
-  const streamMock = deps.streamMock ?? new MockClient(config.mockUrl, config.mockPublicUrl, config.serviceToken);
+  const dbPath = config.databasePath ?? ":memory:";
+  const needsSharedDb = !deps.inspectionRepository || !deps.mcpTokens || !deps.streamMock;
+  let sharedDb: DatabaseSync | undefined;
+  if (needsSharedDb) {
+    if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true });
+    sharedDb = new DatabaseSync(dbPath);
+  }
+
+  const inspectionEngine = deps.inspectionEngine ?? new LocalInspectionEngine();
+  const inspectionRepository = deps.inspectionRepository ?? new InspectionHistoryStore(sharedDb!);
+  const mcpTokens = deps.mcpTokens ?? new McpTokenStore(sharedDb!);
+
+  let localStreamMock: LocalStreamMockEngine | undefined;
+  let streamMock: StreamMockEngine & { close?: () => void };
+  if (deps.streamMock) {
+    streamMock = deps.streamMock;
+  } else {
+    const storageDir = dbPath !== ":memory:" ? join(dirname(dbPath), "streams") : undefined;
+    const streamStore = new StreamStore(sharedDb!, storageDir);
+    localStreamMock = new LocalStreamMockEngine({
+      store: streamStore,
+      publicBaseUrl: config.mockPublicUrl,
+    });
+    streamMock = localStreamMock;
+  }
+
   const auth = createAuthHook(config);
-  const mcpTokens = deps.mcpTokens ?? new McpTokenStore(config.databasePath ?? ":memory:");
-  const investigations = deps.investigations ?? new InvestigationStore(config.databasePath ?? ":memory:");
-  const boards = deps.boards ?? new BoardStore(config.databasePath ?? ":memory:");
-  const incrementalEngine = inspectionEngine as IncrementalInspectionEngine;
 
   registerAuthErrorHandler(app);
 
   app.get("/health", async () => ({ status: "ok" }));
 
   app.get("/v1/services", async () => ({
-    lens: { url: config.lensUrl },
-    mock: { url: config.mockUrl },
+    inspect: { mode: "in-process" },
+    streams: { mode: "in-process" },
   }));
 
   registerInspectionRoutes(app, { engine: inspectionEngine, auth, repository: inspectionRepository });
-  registerInvestigationRoutes(app, {
-    engine: incrementalEngine,
-    inspections: inspectionRepository,
-    investigations,
-    auth,
-  });
   registerStreamRoutes(app, { engine: streamMock, auth });
   registerPlaybackRoutes(app, { engine: streamMock, auth });
   registerMcpTokenRoutes(app, { auth, tokens: mcpTokens });
-  registerBoardRoutes(app, { auth, boards });
   registerMcpRoutes(app, {
-    boards,
-    engine: incrementalEngine,
+    engine: inspectionEngine,
     repository: inspectionRepository,
     tokens: mcpTokens,
-    investigations,
   });
-  app.addHook("onClose", () => boards.close?.());
-  app.addHook("onClose", () => mcpTokens.close?.());
-  app.addHook("onClose", () => inspectionRepository.close?.());
-  app.addHook("onClose", () => investigations.close?.());
+
+  if (localStreamMock) {
+    registerLocalMockDataPlane(app, localStreamMock);
+  } else {
+    app.all("/mock/api", async (_req, reply) => reply.code(404).send({ error: "not_found" }));
+    app.all("/mock/api/*", async (_req, reply) => reply.code(404).send({ error: "not_found" }));
+  }
+
+  if (config.uiDistDir) {
+    registerStaticUi(app, config.uiDistDir);
+  }
+
+  app.addHook("onClose", () => {
+    streamMock.close?.();
+    mcpTokens.close?.();
+    inspectionRepository.close?.();
+    sharedDb?.close();
+  });
 
   if (!config.clerkSecretKey) {
     app.log.warn("auth disabled: CLERK_SECRET_KEY não configurada (dev-mode aberto)");

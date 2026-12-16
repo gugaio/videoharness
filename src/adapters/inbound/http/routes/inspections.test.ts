@@ -1,29 +1,32 @@
 import { describe, expect, it } from "vitest";
 import { buildApp } from "../../../../infrastructure/server.js";
-import { LensClient } from "../../../outbound/lens/lens-client.js";
-import type { LensFetch } from "../../../outbound/lens/lens-client.js";
+import { InspectionEngineError, type InspectionEngine } from "../../../../application/ports/inspection-engine.js";
 import { InspectionHistoryStore } from "../../../outbound/sqlite/inspection-history-store.js";
 
 const baseConfig = {
   host: "127.0.0.1",
   port: 0,
-  lensUrl: "http://lens:8000",
-  mockUrl: "http://mock:8080",
-  mockPublicUrl: "http://127.0.0.1:8081",
-  serviceToken: "test-token",
+  mockPublicUrl: "http://127.0.0.1:3210",
 };
 
-function lensStub(response: { status: number; body: unknown }): LensFetch {
-  return async () =>
-    new Response(JSON.stringify(response.body), {
-      status: response.status,
-      headers: { "content-type": "application/json" },
-    });
-}
-
-function appWithLens(lensResponse: { status: number; body: unknown }) {
-  const lens = new LensClient("http://lens:8000", lensStub(lensResponse));
-  return buildApp(baseConfig, { inspectionEngine: lens });
+function engineStub(overrides: Partial<InspectionEngine> = {}): InspectionEngine {
+  return {
+    createInspection: async () => ({
+      inspection_id: "insp-1",
+      status: "queued",
+      status_url: "/v1/inspections/insp-1",
+      view_url: "/dashboard/inspect/insp-1",
+      expires_at: "2026-09-08T00:00:00Z",
+    }),
+    getInspection: async () => ({
+      inspection_id: "insp-1",
+      status: "completed",
+      created_at: "2026-09-08T00:00:00Z",
+      expires_at: "2026-09-08T01:00:00Z",
+    }),
+    getSnapshot: async () => ({ schema_version: "1.5", source: {} }),
+    ...overrides,
+  };
 }
 
 function historyWithInspection(): InspectionHistoryStore {
@@ -31,25 +34,16 @@ function historyWithInspection(): InspectionHistoryStore {
   history.create("dev-user", "https://example.com/master.m3u8", {
     inspection_id: "insp-1",
     status: "queued",
-    status_url: "/api/v1/inspections/insp-1",
-    view_url: "/inspect/insp-1",
+    status_url: "/v1/inspections/insp-1",
+    view_url: "/dashboard/inspect/insp-1",
     expires_at: "2026-09-08T00:00:00Z",
   });
   return history;
 }
 
 describe("inspection routes (dev-mode auth)", () => {
-  it("creates an inspection through the lens", async () => {
-    const app = appWithLens({
-      status: 202,
-      body: {
-        inspection_id: "insp-1",
-        status: "queued",
-        status_url: "/api/v1/inspections/insp-1",
-        view_url: "/inspect/insp-1",
-        expires_at: "2026-09-08T00:00:00Z",
-      },
-    });
+  it("creates an inspection through the engine", async () => {
+    const app = buildApp(baseConfig, { inspectionEngine: engineStub() });
     const response = await app.inject({
       method: "POST",
       url: "/v1/inspections",
@@ -65,7 +59,7 @@ describe("inspection routes (dev-mode auth)", () => {
   });
 
   it("rejects a body without url", async () => {
-    const app = appWithLens({ status: 202, body: {} });
+    const app = buildApp(baseConfig, { inspectionEngine: engineStub() });
     const response = await app.inject({
       method: "POST",
       url: "/v1/inspections",
@@ -76,16 +70,7 @@ describe("inspection routes (dev-mode auth)", () => {
   });
 
   it("redacts query credentials in persisted history", async () => {
-    const app = appWithLens({
-      status: 202,
-      body: {
-        inspection_id: "insp-1",
-        status: "queued",
-        status_url: "/api/v1/inspections/insp-1",
-        view_url: "/inspect/insp-1",
-        expires_at: "2026-09-08T00:00:00Z",
-      },
-    });
+    const app = buildApp(baseConfig, { inspectionEngine: engineStub() });
     await app.inject({
       method: "POST",
       url: "/v1/inspections",
@@ -119,10 +104,12 @@ describe("inspection routes (dev-mode auth)", () => {
     await app.close();
   });
 
-  it("propagates lens 404 on detail", async () => {
+  it("propagates engine 404 on detail", async () => {
     const history = historyWithInspection();
     const app = buildApp(baseConfig, {
-      inspectionEngine: new LensClient("http://lens:8000", lensStub({ status: 404, body: { detail: "inspeção não encontrada" } })),
+      inspectionEngine: engineStub({
+        getInspection: async () => { throw new InspectionEngineError(404, "inspeção não encontrada"); },
+      }),
       inspectionRepository: history,
     });
     const response = await app.inject({ method: "GET", url: "/v1/inspections/insp-1" });
@@ -130,30 +117,32 @@ describe("inspection routes (dev-mode auth)", () => {
     await app.close();
   });
 
-  it("passes the snapshot through", async () => {
+  it("passes the snapshot through and archives it", async () => {
     const history = historyWithInspection();
     const app = buildApp(baseConfig, {
-      inspectionEngine: new LensClient("http://lens:8000", lensStub({ status: 200, body: { schema_version: "1.13", source: {} } })),
+      inspectionEngine: engineStub(),
       inspectionRepository: history,
     });
     const response = await app.inject({ method: "GET", url: "/v1/inspections/insp-1/snapshot" });
     expect(response.statusCode).toBe(200);
-    expect(response.json()).toMatchObject({ schema_version: "1.13" });
-    expect(history.getSnapshot("dev-user", "insp-1")).toMatchObject({ schema_version: "1.13" });
+    expect(response.json()).toMatchObject({ schema_version: "1.5" });
+    expect(history.getSnapshot("dev-user", "insp-1")).toMatchObject({ schema_version: "1.5" });
     await app.close();
   });
 
-  it("returns 502 when lens is unreachable", async () => {
-    const lens = new LensClient("http://lens:8000", async () => {
-      throw new Error("boom");
+  it("returns 502 when engine errors with 502", async () => {
+    const app = buildApp(baseConfig, {
+      inspectionEngine: engineStub({
+        getInspection: async () => { throw new InspectionEngineError(502, "boom"); },
+      }),
+      inspectionRepository: historyWithInspection(),
     });
-    const app = buildApp(baseConfig, { inspectionEngine: lens, inspectionRepository: historyWithInspection() });
     const response = await app.inject({ method: "GET", url: "/v1/inspections/insp-1" });
     expect(response.statusCode).toBe(502);
     await app.close();
   });
 
-  it("serves an archived terminal detail when the Lens record has expired", async () => {
+  it("serves an archived terminal detail when the engine record has expired", async () => {
     const history = historyWithInspection();
     history.updateDetail("dev-user", {
       inspection_id: "insp-1",
@@ -161,10 +150,12 @@ describe("inspection routes (dev-mode auth)", () => {
       created_at: "2026-09-08T00:00:00Z",
       expires_at: "2026-09-08T01:00:00Z",
     });
-    const lens = new LensClient("http://lens:8000", async () => {
-      throw new Error("expired");
+    const app = buildApp(baseConfig, {
+      inspectionEngine: engineStub({
+        getInspection: async () => { throw new InspectionEngineError(404, "expired"); },
+      }),
+      inspectionRepository: history,
     });
-    const app = buildApp(baseConfig, { inspectionEngine: lens, inspectionRepository: history });
     const response = await app.inject({ method: "GET", url: "/v1/inspections/insp-1" });
     expect(response.statusCode).toBe(200);
     expect(response.json()).toMatchObject({ status: "completed" });
@@ -174,10 +165,9 @@ describe("inspection routes (dev-mode auth)", () => {
 
 describe("auth", () => {
   it("rejects requests without a bearer token when clerk is configured", async () => {
-    const lens = new LensClient("http://lens:8000", lensStub({ status: 200, body: {} }));
     const app = buildApp(
       { ...baseConfig, clerkSecretKey: "sk_test_invalid" },
-      { inspectionEngine: lens },
+      { inspectionEngine: engineStub() },
     );
     const response = await app.inject({ method: "GET", url: "/v1/inspections/insp-1" });
     expect(response.statusCode).toBe(401);
@@ -185,10 +175,9 @@ describe("auth", () => {
   });
 
   it("rejects an invalid bearer token when clerk is configured", async () => {
-    const lens = new LensClient("http://lens:8000", lensStub({ status: 200, body: {} }));
     const app = buildApp(
       { ...baseConfig, clerkSecretKey: "sk_test_invalid" },
-      { inspectionEngine: lens },
+      { inspectionEngine: engineStub() },
     );
     const response = await app.inject({
       method: "GET",
@@ -199,10 +188,17 @@ describe("auth", () => {
     await app.close();
   });
 
-  it("keeps health open even with clerk configured", async () => {
-    const app = buildApp({ ...baseConfig, clerkSecretKey: "sk_test_invalid" });
-    const response = await app.inject({ method: "GET", url: "/health" });
-    expect(response.statusCode).toBe(200);
+  it("never echoes the authorization header in error responses", async () => {
+    const app = buildApp(
+      { ...baseConfig, clerkSecretKey: "sk_test_invalid" },
+      { inspectionEngine: engineStub() },
+    );
+    const response = await app.inject({
+      method: "GET",
+      url: "/v1/inspections/insp-1",
+      headers: { authorization: "Bearer super-secret-jwt" },
+    });
+    expect(response.body).not.toContain("super-secret-jwt");
     await app.close();
   });
 });

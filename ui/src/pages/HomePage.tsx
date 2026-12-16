@@ -157,7 +157,7 @@ export default function HomePage() {
             <ul>
               <li><strong>Inspect:</strong> snapshots canônicos de HLS/DASH, codecs, GOP e entrega HTTP.</li>
               <li><strong>Streams &amp; Lab:</strong> clones, proxy on-demand, presets de falha e correlação CMCD.</li>
-              <li><strong>Boards &amp; MCP:</strong> monitoramento por SLA e conexão segura para agentes via <code>/api/mcp</code>.</li>
+              <li><strong>MCP:</strong> conexão segura para agentes inspecionarem streams via <code>/api/mcp</code>.</li>
             </ul>
           </section>
         </div>

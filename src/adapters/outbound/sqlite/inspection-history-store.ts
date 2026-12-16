@@ -21,10 +21,17 @@ type InspectionRow = {
 /** Persistência do produto: a Lens continua sendo apenas a engine temporária. */
 export class InspectionHistoryStore implements InspectionRepository {
   private readonly db: DatabaseSync;
+  private readonly ownsDb: boolean;
 
-  constructor(databasePath: string) {
-    if (databasePath !== ":memory:") mkdirSync(dirname(databasePath), { recursive: true });
-    this.db = new DatabaseSync(databasePath);
+  constructor(database: string | DatabaseSync) {
+    if (typeof database === "string") {
+      if (database !== ":memory:") mkdirSync(dirname(database), { recursive: true });
+      this.db = new DatabaseSync(database);
+      this.ownsDb = true;
+    } else {
+      this.db = database;
+      this.ownsDb = false;
+    }
     this.db.exec(`
       PRAGMA journal_mode = WAL;
       PRAGMA foreign_keys = ON;
@@ -135,7 +142,7 @@ export class InspectionHistoryStore implements InspectionRepository {
   }
 
   close(): void {
-    this.db.close();
+    if (this.ownsDb) this.db.close();
   }
 }
 
